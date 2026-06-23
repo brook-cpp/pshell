@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+bssh - Batch SSH execution tool
+
+Usage:
+  bssh -H "192.168.1.1,192.168.1.2" -u root -p mypass -c "uptime"
+  bssh -H hosts.txt -u deploy -k ~/.ssh/id_rsa -c "df -h" -j 20
+  bssh -H "web1,web2" -u ubuntu -c "systemctl status nginx" --no-color
+"""
+
+import argparse
+import os
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List, Optional, Tuple
+
+try:
+    import paramiko
+except ImportError:
+    print("Error: paramiko is required. Install with: pip3 install paramiko", file=sys.stderr)
+    sys.exit(1)
+
+
+# ── ANSI colors ────────────────────────────────────────────────────────────────
+
+class Color:
+    BOLD   = '\033[1m'
+    CYAN   = '\033[36m'
+    GREEN  = '\033[32m'
+    RED    = '\033[31m'
+    YELLOW = '\033[33m'
+    DIM    = '\033[2m'
+    RESET  = '\033[0m'
+
+    @classmethod
+    def disable(cls):
+        cls.BOLD = cls.CYAN = cls.GREEN = cls.RED = cls.YELLOW = cls.DIM = cls.RESET = ''
+
+
+# ── SSH execution ──────────────────────────────────────────────────────────────
+
+def ssh_execute(
+    host: str,
+    port: int,
+    user: str,
+    command: str,
+    password: Optional[str] = None,
+    key_file: Optional[str] = None,
+    timeout: int = 30,
+) -> Tuple[str, str, str, int]:
+    """
+    Execute a command on a remote host.
+    Returns (host, stdout, stderr, exit_code).
+    exit_code == -1 signals a connection/transport error (stderr holds the message).
+    """
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    try:
+        kwargs: dict = dict(
+            hostname=host,
+            port=port,
+            username=user,
+            timeout=timeout,
+            banner_timeout=timeout,
+            auth_timeout=timeout,
+        )
+        if password:
+            kwargs['password'] = password
+            kwargs['look_for_keys'] = False
+            kwargs['allow_agent'] = False
+        elif key_file:
+            kwargs['key_filename'] = os.path.expanduser(key_file)
+            kwargs['look_for_keys'] = False
+            kwargs['allow_agent'] = False
+        else:
+            # Passwordless: try ssh-agent + default key files
+            kwargs['look_for_keys'] = True
+            kwargs['allow_agent'] = True
+
+        client.connect(**kwargs)
+
+        _, stdout_obj, stderr_obj = client.exec_command(command, timeout=timeout)
+        exit_code = stdout_obj.channel.recv_exit_status()
+        stdout = stdout_obj.read().decode('utf-8', errors='replace')
+        stderr = stderr_obj.read().decode('utf-8', errors='replace')
+        return host, stdout, stderr, exit_code
+
+    except Exception as exc:
+        return host, '', str(exc), -1
+    finally:
+        client.close()
+
+
+# ── Output formatting ──────────────────────────────────────────────────────────
+
+def format_result(host: str, stdout: str, stderr: str, exit_code: int) -> str:
+    C = Color
+    width = 64
+    sep = '─' * width
+
+    if exit_code == 0:
+        badge = f"{C.GREEN}[OK]{C.RESET}"
+    elif exit_code == -1:
+        badge = f"{C.RED}[CONNECT ERROR]{C.RESET}"
+    else:
+        badge = f"{C.YELLOW}[EXIT {exit_code}]{C.RESET}"
+
+    header = f"{C.BOLD}{C.CYAN}┌{sep}┐{C.RESET}"
+    title  = f"{C.BOLD}{C.CYAN}│{C.RESET} Host: {C.BOLD}{host}{C.RESET}  {badge}"
+    footer = f"{C.BOLD}{C.CYAN}└{sep}┘{C.RESET}"
+
+    parts = [header, title, footer]
+
+    if stdout.strip():
+        parts.append(stdout.rstrip('\n'))
+
+    if stderr.strip():
+        parts.append(f"{C.RED}--- stderr ---{C.RESET}")
+        parts.append(f"{C.RED}{stderr.rstrip(chr(10))}{C.RESET}")
+
+    if not stdout.strip() and not stderr.strip():
+        parts.append(f"{C.DIM}(no output){C.RESET}")
+
+    parts.append('')
+    return '\n'.join(parts)
+
+
+# ── Host loading ───────────────────────────────────────────────────────────────
+
+def load_hosts(source: str) -> List[str]:
+    """Accept a comma-separated list or a file path (one host per line, # comments ok)."""
+    if os.path.isfile(source):
+        with open(source) as f:
+            return [
+                line.strip()
+                for line in f
+                if line.strip() and not line.lstrip().startswith('#')
+            ]
+    return [h.strip() for h in source.split(',') if h.strip()]
+
+
+def parse_host_port(raw: str, default_port: int) -> Tuple[str, int]:
+    """Split 'host:port' or '[ipv6]:port' — fall back to default_port."""
+    if raw.startswith('['):          # IPv6 bracket notation
+        bracket_end = raw.find(']')
+        host = raw[1:bracket_end]
+        rest = raw[bracket_end + 1:]
+        port = int(rest[1:]) if rest.startswith(':') else default_port
+    elif raw.count(':') == 1:        # host:port
+        host, port_str = raw.rsplit(':', 1)
+        port = int(port_str)
+    else:
+        host, port = raw, default_port
+    return host, port
+
+
+# ── Main ───────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog='bssh',
+        description='Batch SSH command execution tool',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Password auth, 2 hosts inline
+  bssh -H "192.168.1.1,192.168.1.2" -u root -p secret -c "uptime"
+
+  # SSH key, hosts from file, 20 parallel workers
+  bssh -H hosts.txt -u deploy -k ~/.ssh/id_rsa -c "df -h" -j 20
+
+  # Passwordless (ssh-agent / default key), custom port
+  bssh -H "web1,web2,web3" -u ubuntu -P 2222 -c "systemctl status nginx"
+
+  # Save output to file (no ANSI)
+  bssh -H hosts.txt -u root -c "uname -r" -o results.txt
+
+hosts file format (one per line, # comments ok):
+  192.168.1.10
+  192.168.1.11:2222   # custom port per host
+  # 192.168.1.12      # this host is skipped
+""",
+    )
+
+    parser.add_argument('-H', '--hosts', required=True,
+                        help='Comma-separated host list OR path to a hosts file')
+    parser.add_argument('-u', '--user', required=True,
+                        help='SSH username')
+    parser.add_argument('-p', '--password', default=None,
+                        help='SSH password (omit to use key auth)')
+    parser.add_argument('-k', '--key', default=None,
+                        help='Path to SSH private key file (default: ssh-agent / ~/.ssh/id_rsa etc.)')
+    parser.add_argument('-c', '--command', required=True,
+                        help='Command to run on each remote host')
+    parser.add_argument('-j', '--parallel', type=int, default=10,
+                        help='Max parallel connections (default: 10)')
+    parser.add_argument('-P', '--port', type=int, default=22,
+                        help='Default SSH port (default: 22, override per-host with host:port)')
+    parser.add_argument('-t', '--timeout', type=int, default=30,
+                        help='Connect/command timeout in seconds (default: 30)')
+    parser.add_argument('-o', '--output', default=None,
+                        help='Also write results to this file (plain text, no color)')
+    parser.add_argument('--no-color', action='store_true',
+                        help='Disable colored output')
+
+    args = parser.parse_args()
+
+    # Disable color if asked or stdout is not a tty
+    if args.no_color or not sys.stdout.isatty():
+        Color.disable()
+
+    # Load hosts
+    try:
+        raw_hosts = load_hosts(args.hosts)
+    except OSError as exc:
+        print(f"Error reading hosts: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if not raw_hosts:
+        print("Error: no hosts found.", file=sys.stderr)
+        sys.exit(1)
+
+    host_list: List[Tuple[str, int]] = [
+        parse_host_port(h, args.default_port if hasattr(args, 'default_port') else args.port)
+        for h in raw_hosts
+    ]
+
+    total     = len(host_list)
+    workers   = min(args.parallel, total)
+    print_lock = threading.Lock()
+    file_lock  = threading.Lock()
+
+    summary: dict = {'ok': 0, 'fail': 0, 'error': 0}
+
+    # Output file (plain, no ANSI)
+    out_file = open(args.output, 'w') if args.output else None
+
+    print(
+        f"{Color.BOLD}bssh{Color.RESET} — {total} host(s), "
+        f"{workers} parallel worker(s)\n"
+        f"  user   : {args.user}\n"
+        f"  auth   : {'password' if args.password else ('key: ' + args.key) if args.key else 'passwordless (agent/default key)'}\n"
+        f"  command: {Color.BOLD}{args.command}{Color.RESET}\n"
+    )
+
+    def run(host: str, port: int) -> None:
+        result = ssh_execute(
+            host=host,
+            port=port,
+            user=args.user,
+            command=args.command,
+            password=args.password,
+            key_file=args.key,
+            timeout=args.timeout,
+        )
+        h, stdout, stderr, code = result
+
+        with print_lock:
+            print(format_result(h, stdout, stderr, code))
+            if code == 0:
+                summary['ok'] += 1
+            elif code == -1:
+                summary['error'] += 1
+            else:
+                summary['fail'] += 1
+
+        if out_file:
+            import re
+            plain = re.sub(r'\033\[[0-9;]*m', '', format_result(h, stdout, stderr, code))
+            with file_lock:
+                out_file.write(plain + '\n')
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(run, h, p): (h, p) for h, p in host_list}
+            for future in as_completed(futures):
+                exc = future.exception()
+                if exc:
+                    h, _ = futures[future]
+                    with print_lock:
+                        print(f"{Color.RED}Unexpected error for {h}: {exc}{Color.RESET}\n")
+    finally:
+        if out_file:
+            out_file.close()
+
+    # Summary
+    ok_s  = f"{Color.GREEN}{summary['ok']} ok{Color.RESET}"
+    fl_s  = f"{Color.YELLOW}{summary['fail']} non-zero{Color.RESET}"
+    er_s  = f"{Color.RED}{summary['error']} connect-error{Color.RESET}"
+    print(f"{Color.BOLD}Done.{Color.RESET}  {ok_s} / {fl_s} / {er_s}  (total {total})")
+    if args.output:
+        print(f"Output written to: {args.output}")
+
+
+if __name__ == '__main__':
+    main()
+
