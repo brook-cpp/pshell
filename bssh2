@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""
+bssh2 - Batch SSH execution tool (wraps system ssh / sshpass)
+No external Python dependencies required.
+
+Requirements:
+  - ssh    (always required)
+  - sshpass (only for password auth: apt install sshpass / brew install hudochenkov/sshpass/sshpass)
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List, Optional, Tuple
+
+
+# ── ANSI colors ────────────────────────────────────────────────────────────────
+
+class Color:
+    BOLD   = '\033[1m'
+    CYAN   = '\033[36m'
+    GREEN  = '\033[32m'
+    RED    = '\033[31m'
+    YELLOW = '\033[33m'
+    DIM    = '\033[2m'
+    RESET  = '\033[0m'
+
+    @classmethod
+    def off(cls):
+        for attr in ('BOLD', 'CYAN', 'GREEN', 'RED', 'YELLOW', 'DIM', 'RESET'):
+            setattr(cls, attr, '')
+
+
+# ── SSH command builder ────────────────────────────────────────────────────────
+
+_SSH_BASE_OPTS = [
+    '-o', 'StrictHostKeyChecking=no',
+    '-o', 'UserKnownHostsFile=/dev/null',
+    '-o', 'LogLevel=ERROR',        # suppress "Warning: Permanently added ..."
+]
+
+def build_cmd(
+    host: str,
+    port: int,
+    user: str,
+    command: str,
+    password: Optional[str],
+    key_file: Optional[str],
+    timeout: int,
+) -> Tuple[List[str], dict]:
+    """
+    Return (argv_list, extra_env).
+    Password is passed via SSHPASS env-var (not argv) to avoid ps exposure.
+    """
+    opts = _SSH_BASE_OPTS + [
+        '-o', f'ConnectTimeout={timeout}',
+        '-o', f'ServerAliveInterval={timeout}',
+        '-o', 'ServerAliveCountMax=1',
+        '-p', str(port),
+    ]
+
+    extra_env: dict = {}
+
+    if password:
+        opts += ['-o', 'PasswordAuthentication=yes',
+                 '-o', 'BatchMode=no']
+        # sshpass -e reads password from $SSHPASS (not visible in `ps aux`)
+        argv = ['sshpass', '-e', 'ssh'] + opts + [f'{user}@{host}', command]
+        extra_env['SSHPASS'] = password
+    elif key_file:
+        opts += ['-i', os.path.expanduser(key_file),
+                 '-o', 'BatchMode=yes',
+                 '-o', 'PasswordAuthentication=no']
+        argv = ['ssh'] + opts + [f'{user}@{host}', command]
+    else:
+        # Passwordless: ssh-agent or default keys (~/.ssh/id_*)
+        opts += ['-o', 'BatchMode=yes']
+        argv = ['ssh'] + opts + [f'{user}@{host}', command]
+
+    return argv, extra_env
+
+
+# ── Execution ──────────────────────────────────────────────────────────────────
+
+def ssh_execute(
+    host: str,
+    port: int,
+    user: str,
+    command: str,
+    password: Optional[str],
+    key_file: Optional[str],
+    timeout: int,
+) -> Tuple[str, str, str, int]:
+    """
+    Run command on remote host.
+    Returns (host, stdout, stderr, exit_code).
+    exit_code -1 means a local/OS-level error (ssh not found, timeout, etc.).
+    """
+    argv, extra_env = build_cmd(host, port, user, command, password, key_file, timeout)
+    env = {**os.environ, **extra_env}
+
+    try:
+        proc = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout + 5,   # outer guard, slightly beyond ssh's own timeout
+            env=env,
+        )
+        stdout = proc.stdout.decode('utf-8', errors='replace')
+        stderr = proc.stderr.decode('utf-8', errors='replace')
+        return host, stdout, stderr, proc.returncode
+
+    except subprocess.TimeoutExpired:
+        return host, '', f'Local timeout after {timeout + 5}s', -1
+    except FileNotFoundError as exc:
+        binary = argv[0]
+        hint = ' (install: apt install sshpass)' if binary == 'sshpass' else ''
+        return host, '', f"'{binary}' not found{hint}: {exc}", -1
+    except Exception as exc:
+        return host, '', str(exc), -1
+
+
+# ── Output formatting ──────────────────────────────────────────────────────────
+
+_ANSI_RE = re.compile(r'\033\[[0-9;]*m')
+
+def strip_ansi(s: str) -> str:
+    return _ANSI_RE.sub('', s)
+
+
+def format_result(host: str, stdout: str, stderr: str, exit_code: int) -> str:
+    C = Color
+    width = 64
+
+    if exit_code == 0:
+        badge = f"{C.GREEN}[OK]{C.RESET}"
+    elif exit_code == -1:
+        badge = f"{C.RED}[ERROR]{C.RESET}"
+    else:
+        badge = f"{C.YELLOW}[EXIT {exit_code}]{C.RESET}"
+
+    lines = [
+        f"{C.BOLD}{C.CYAN}┌{'─' * width}┐{C.RESET}",
+        f"{C.BOLD}{C.CYAN}│{C.RESET} Host: {C.BOLD}{host}{C.RESET}  {badge}",
+        f"{C.BOLD}{C.CYAN}└{'─' * width}┘{C.RESET}",
+    ]
+
+    if stdout.strip():
+        lines.append(stdout.rstrip('\n'))
+
+    if stderr.strip():
+        lines.append(f"{C.RED}[stderr]{C.RESET}")
+        lines.append(f"{C.RED}{stderr.rstrip()}{C.RESET}")
+
+    if not stdout.strip() and not stderr.strip():
+        lines.append(f"{C.DIM}(no output){C.RESET}")
+
+    lines.append('')
+    return '\n'.join(lines)
+
+
+# ── Host loading ───────────────────────────────────────────────────────────────
+
+def hosts_from_inline(value: str) -> List[str]:
+    return [h.strip() for h in value.split(',') if h.strip()]
+
+
+def hosts_from_file(path: str) -> List[str]:
+    with open(path) as f:
+        return [
+            ln.strip()
+            for ln in f
+            if ln.strip() and not ln.lstrip().startswith('#')
+        ]
+
+
+def parse_host_port(raw: str, default_port: int) -> Tuple[str, int]:
+    """Handle host, host:port, and [ipv6]:port."""
+    if raw.startswith('['):
+        end = raw.index(']')
+        host = raw[1:end]
+        rest = raw[end + 1:]
+        port = int(rest[1:]) if rest.startswith(':') else default_port
+    elif raw.count(':') == 1:
+        host, port_s = raw.rsplit(':', 1)
+        port = int(port_s)
+    else:
+        host, port = raw, default_port
+    return host, port
+
+
+# ── Main ───────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog='bssh',
+        description='Batch SSH command execution tool (wraps system ssh)',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+        epilog="""
+Auth modes (pick one):
+  -p PASSWORD        password auth via sshpass (must be installed)
+  -k KEYFILE         public-key auth with a specific private key
+  (neither)          passwordless: ssh-agent or default ~/.ssh/id_* keys
+
+Host list formats:
+  -h "h1,h2,h3"           inline comma-separated
+  -f hosts.txt             file, one host per line
+  host:port in the list    per-host port override (e.g. 10.0.0.1:2222)
+  # comment lines          ignored in host files (-f only)
+
+Examples:
+  bssh -h "10.0.0.1,10.0.0.2" -u root -p secret  -c "uptime"
+  bssh -f hosts.txt            -u deploy -k ~/.ssh/id_ed25519 -c "df -h" -j 20
+  bssh -h "web1,web2,web3"     -u ubuntu -c "systemctl status nginx"
+  bssh -f hosts.txt            -u root   -c "uname -r" -o results.txt
+""",
+    )
+
+    parser.add_argument('--help', action='help',
+                        help='Show this help message and exit')
+
+    host_group = parser.add_mutually_exclusive_group(required=True)
+    host_group.add_argument('-h', '--host',
+                            help='Inline comma-separated host list')
+    host_group.add_argument('-f', '--file',
+                            help='Path to hosts file (one host per line, # comments ok)')
+    parser.add_argument('-u', '--user',     required=True,
+                        help='SSH username')
+    parser.add_argument('-p', '--password', default=None,
+                        help='SSH password (requires sshpass)')
+    parser.add_argument('-k', '--key',      default=None,
+                        help='Private key file')
+    parser.add_argument('-c', '--command',  required=True,
+                        help='Command to run on each host')
+    parser.add_argument('-j', '--parallel', type=int, default=10,
+                        help='Max parallel connections (default: 10)')
+    parser.add_argument('-P', '--port',     type=int, default=22,
+                        help='Default SSH port (default: 22)')
+    parser.add_argument('-t', '--timeout',  type=int, default=30,
+                        help='ConnectTimeout in seconds (default: 30)')
+    parser.add_argument('-o', '--output',   default=None,
+                        help='Also save output to file (plain text)')
+    parser.add_argument('--no-color',       action='store_true',
+                        help='Disable ANSI color output')
+
+    args = parser.parse_args()
+
+    if args.no_color or not sys.stdout.isatty():
+        Color.off()
+
+    # Pre-flight: check for sshpass when password auth is requested
+    if args.password and not shutil.which('sshpass'):
+        print(
+            f"{Color.RED}Error:{Color.RESET} password auth requires 'sshpass'.\n"
+            "  Linux : apt install sshpass  /  yum install sshpass\n"
+            "  macOS : brew install hudochenkov/sshpass/sshpass",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if not shutil.which('ssh'):
+        print(f"{Color.RED}Error:{Color.RESET} 'ssh' not found in PATH.", file=sys.stderr)
+        sys.exit(1)
+
+    # Load hosts
+    try:
+        if args.file:
+            raw_hosts = hosts_from_file(args.file)
+        else:
+            raw_hosts = hosts_from_inline(args.host)
+    except OSError as exc:
+        print(f"Error reading hosts file: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if not raw_hosts:
+        print("Error: no hosts found.", file=sys.stderr)
+        sys.exit(1)
+
+    host_list = [parse_host_port(h, args.port) for h in raw_hosts]
+    total   = len(host_list)
+    workers = min(args.parallel, total)
+
+    if args.password:
+        auth_desc = 'password (sshpass)'
+    elif args.key:
+        auth_desc = f'key: {args.key}'
+    else:
+        auth_desc = 'passwordless (agent / default key)'
+
+    print(
+        f"{Color.BOLD}bssh{Color.RESET}  "
+        f"{total} host(s)  {workers} parallel worker(s)\n"
+        f"  user   : {args.user}\n"
+        f"  auth   : {auth_desc}\n"
+        f"  command: {Color.BOLD}{args.command}{Color.RESET}\n"
+    )
+
+    print_lock = threading.Lock()
+    file_lock  = threading.Lock()
+    summary = {'ok': 0, 'fail': 0, 'error': 0}
+    out_file = open(args.output, 'w') if args.output else None
+
+    def run(host: str, port: int) -> None:
+        result = ssh_execute(
+            host=host, port=port, user=args.user, command=args.command,
+            password=args.password, key_file=args.key, timeout=args.timeout,
+        )
+        h, stdout, stderr, code = result
+        block = format_result(h, stdout, stderr, code)
+
+        with print_lock:
+            print(block)
+            if   code == 0:  summary['ok']    += 1
+            elif code == -1: summary['error'] += 1
+            else:            summary['fail']  += 1
+
+        if out_file:
+            with file_lock:
+                out_file.write(strip_ansi(block) + '\n')
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(run, h, p): (h, p) for h, p in host_list}
+            for fut in as_completed(futures):
+                exc = fut.exception()
+                if exc:
+                    h, _ = futures[fut]
+                    with print_lock:
+                        print(f"{Color.RED}Unexpected: {h}: {exc}{Color.RESET}\n")
+    finally:
+        if out_file:
+            out_file.close()
+
+    C = Color
+    print(
+        f"{C.BOLD}Done.{C.RESET}  "
+        f"{C.GREEN}{summary['ok']} ok{C.RESET} / "
+        f"{C.YELLOW}{summary['fail']} non-zero exit{C.RESET} / "
+        f"{C.RED}{summary['error']} error{C.RESET}"
+        f"  (total {total})"
+    )
+    if args.output:
+        print(f"Saved to: {args.output}")
+
+
+if __name__ == '__main__':
+    main()
